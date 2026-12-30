@@ -1,0 +1,24 @@
+name: ai-pr-gate
+
+# Runs the shared AI PR gate against this repo's REVIEW.md. pull_request_target reads REVIEW.md from the
+# base branch, so PR code never runs. The AI_PR_GATE_MODE variable picks off, shadow or on.
+
+on: # zizmor: ignore[dangerous-triggers] -- reads REVIEW.md from the base branch; PR code is never checked out or run
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, synchronize, converted_to_draft, edited, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: overjetdental/devx-cicd-workflows/.github/workflows/ai-pr-gate.yml@v2  # zizmor: ignore[unpinned-uses]
+    with:
+      mode: ${{ vars.AI_PR_GATE_MODE }}
+      wait-for-checks-minutes: 10
+    secrets:
+      AI_PR_GATE_APP_PRIVATE_KEY: ${{ secrets.AI_PR_GATE_APP_PRIVATE_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY_PLATFORM }}

@@ -1,0 +1,153 @@
+name: ai-review-required
+
+# Sets the `ai-pr-gate/reviewed` commit status on the PR head. It is green only when the AI PR gate's own
+# comment records an AI verdict for that exact commit, so a branch rule that requires it stops a PR from
+# merging before the gate has reviewed its last commit (fast merges, or a gate run that never finished).
+# It reads the gate's comment and never calls a model. Run it by hand to fill in the status on open PRs that
+# have none, for example right after a workflow opened one with GITHUB_TOKEN, which starts no other workflow.
+# With the gate off, a manual run refreshes every open PR to green.
+on: # zizmor: ignore[dangerous-triggers] -- reads only the gate comment and sets a commit status; PR code is never checked out or run
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  status:
+    # Comment events: only the gate's App (`<slug>[bot]`, a login no user account can take). Every edit
+    # counts, even one that drops the marker, so a tampered comment turns the status back to pending.
+    # PR edits: only a base change, which the gate reviews again.
+    if: >-
+      (github.event_name == 'pull_request_target'
+       && (github.event.action != 'edited' || github.event.changes.base))
+      || github.event_name == 'workflow_dispatch'
+      || (github.event.issue.pull_request
+          && endsWith(github.event.comment.user.login, '[bot]')
+          && (github.event.comment.user.login == vars.AI_PR_GATE_BOT
+              || github.event.comment.user.login == format('{0}[bot]', vars.AI_PR_GATE_BOT)))
+    concurrency:
+      group: ai-review-required-${{ github.event.pull_request.number || github.event.issue.number || 'all' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      statuses: write
+      pull-requests: read
+      issues: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          BASE_CHANGED_AT: ${{ github.event.action == 'edited' && github.event.changes.base && github.event.pull_request.updated_at || '' }}
+          BOT: ${{ vars.AI_PR_GATE_BOT }}
+          MODE: ${{ vars.AI_PR_GATE_MODE }}
+        run: |
+          set -euo pipefail
+          bot="${BOT%"[bot]"}"
+          re='^<!-- ai-pr-gate head=([0-9a-f]+)( result=([A-Za-z0-9+/=]+))?( attempt=([0-9]+))? -->'
+          off_desc='The AI PR gate is not on in this repo.'
+          comment_query='query($id: ID!) { node(id: $id) { ... on IssueComment { body url updatedAt editor { login __typename } } } }'
+
+          # Prints "<state>\t<description>\t<url>" for the PR's current head.
+          decide() {
+            local pr="$1" head="$2" node comment editor url first verdict based shared
+            if [ "$MODE" != on ]; then
+              # In shadow the gate comments as github-actions[bot] and when off not at all, so a required
+              # status would block every merge. Turning the gate off is the admin's escape hatch.
+              printf 'success\t%s\t\n' "$off_desc"; return
+            fi
+            # The gate keeps its state in its latest marker comment.
+            node=$(gh api --paginate "repos/$REPO/issues/$pr/comments?per_page=100" \
+              | jq -r --arg login "${bot}[bot]" '.[] | select(.user.login == $login and (.body | startswith("<!-- ai-pr-gate"))) | .node_id' \
+              | tail -n 1)
+            if [ -z "$node" ]; then
+              printf 'pending\tWaiting for the AI PR gate. If it never starts, add any label to the PR.\t\n'; return
+            fi
+            # Body and editor from one response, so the body checked is the one the editor wrote. Collaborators
+            # can edit the bot's comment, so its state counts only while the gate wrote it last.
+            comment=$(gh api graphql -f query="$comment_query" -f id="$node" --jq '.data.node')
+            # A user account could own the bare slug, so an editor counts as the gate only when it is a Bot.
+            editor=$(jq -r 'if .editor == null then "" elif .editor.__typename == "Bot" then .editor.login else "user:" + .editor.login end' <<<"$comment")
+            url=$(jq -r '.url' <<<"$comment")
+            if [ -n "$editor" ] && [ "$editor" != "$bot" ] && [ "$editor" != "${bot}[bot]" ]; then
+              printf 'pending\tThe gate comment was edited by someone else. Push or add a label to review again.\t%s\n' "$url"; return
+            fi
+            # A result written before the latest base change reviewed the old diff, whatever event runs this.
+            # The edit's own time covers an event the API doesn't list yet; a delayed run can't undo a newer review.
+            based=$(gh api --paginate "repos/$REPO/issues/$pr/events?per_page=100" \
+              --jq '.[] | select(.event == "base_ref_changed") | .created_at' | tail -n 1)
+            [[ "$BASE_CHANGED_AT" > "$based" ]] && based="$BASE_CHANGED_AT"
+            if [ -n "$based" ] && [[ "$(jq -r '.updatedAt' <<<"$comment")" < "$based" ]]; then
+              printf 'pending\tThe base branch changed. Waiting for the AI PR gate to review again.\t%s\n' "$url"; return
+            fi
+            first=$(jq -r '.body | split("\n")[0]' <<<"$comment")
+            if ! [[ "$first" =~ $re ]] || [ "${BASH_REMATCH[1]}" != "$head" ]; then
+              printf 'pending\tWaiting for the AI PR gate to review this commit.\t%s\n' "$url"; return
+            fi
+            if [ -n "${BASH_REMATCH[3]}" ]; then
+              # A saved result means the gate won't retry this head, not that the model gave a verdict: an
+              # oversized diff or a failed model call is saved with `verdict: null`.
+              verdict=$(base64 -d <<<"${BASH_REMATCH[3]}" | jq -r 'if .verdict then "yes" else (.error // "no verdict") end')
+              # Statuses belong to the commit, so a head shared by PRs with different bases would pass them all.
+              shared=$(gh api "repos/$REPO/commits/$head/pulls" --jq "[.[] | select(.state == \"open\" and .head.sha == \"$head\")] | length")
+              if [ "$verdict" = yes ] && [ "$shared" -gt 1 ]; then
+                printf 'pending\tThis commit heads more than one open PR. Give each PR its own commit to review it.\t%s\n' "$url"
+              elif [ "$verdict" = yes ]; then
+                printf 'success\tThe AI PR gate reviewed this commit.\t%s\n' "$url"
+              else
+                printf 'failure\t%s\t%s\n' "No AI verdict (${verdict:0:60}). Split or push to retry." "$url"
+              fi
+            elif [ "${BASH_REMATCH[5]:-0}" -ge 3 ]; then
+              # The gate stops retrying a head after 3 failed attempts; only a new commit starts it again.
+              printf 'failure\tThe AI review failed %s times on this commit. Push a commit to retry.\t%s\n' "${BASH_REMATCH[5]}" "$url"
+            else
+              printf 'pending\tThe AI review failed %s times on this commit. Add a label to retry.\t%s\n' "${BASH_REMATCH[5]:-0}" "$url"
+            fi
+          }
+
+          # Counts only a status set for this PR: statuses belong to the commit, so another PR with the same head
+          # (or the gate-off bypass, which links nowhere) leaves it to be decided again.
+          has_status() {
+            local url
+            url=$(gh api "repos/$REPO/commits/$1/statuses?per_page=100" \
+              --jq '[.[] | select(.context == "ai-pr-gate/reviewed")][0].target_url // ""') || return 2
+            [[ "$url" == */pull/"$2"#* ]]
+          }
+
+          # Returns non-zero on any failure itself: the backfill calls it under `||`, where `set -e` is off.
+          # `fill`: only write when the head has no status yet, so a backfill doesn't overwrite a per-PR result.
+          set_status() {
+            local pr="$1" fill="${2:-}" head state desc url rc
+            head=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha) || return 1
+            # With the gate off, the manual run refreshes every PR, so turning it off unblocks them all.
+            [ "$MODE" = on ] || fill=""
+            if [ -n "$fill" ]; then
+              has_status "$head" "$pr" && { echo "#$pr $head: already has a status"; return 0; }
+              rc=$?; [ "$rc" = 1 ] || return 1
+            fi
+            IFS=$'\t' read -r state desc url < <(decide "$pr" "$head") || return 1
+            [ -n "$state" ] || return 1
+            if [ -n "$fill" ]; then
+              # Checked again right before writing: a per-PR run may have posted while this one read the comment.
+              has_status "$head" "$pr" && { echo "#$pr $head: got a status meanwhile"; return 0; }
+              rc=$?; [ "$rc" = 1 ] || return 1
+            fi
+            gh api -X POST "repos/$REPO/statuses/$head" -f state="$state" -f context=ai-pr-gate/reviewed \
+              -f description="$desc" ${url:+-f target_url="$url"} >/dev/null || return 1
+            echo "#$pr $head: $state ($desc)"
+          }
+
+          if [ -n "$PR" ]; then
+            set_status "$PR"
+            exit 0
+          fi
+          prs=$(gh pr list -R "$REPO" --state open --limit 1000 --json number --jq '.[].number')
+          failed=0
+          for pr in $prs; do
+            set_status "$pr" fill || { echo "::warning::#$pr: could not set the status"; failed=1; }
+          done
+          exit "$failed"
